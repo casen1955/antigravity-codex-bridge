@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "node",
+      "args": [
+        "server/index.mjs"
+      ]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Bridge",
+  "version": "0.4.0",
+  "description": "Connect Antigravity to your local OpenAI Codex app as an executor subagent: send instructions, monitor live progress, steer mid-turn, review approvals, and manage local threads.",
+  "author": "casen1955",
+  "repository": "https://github.com/casen1955/antigravity-codex-bridge",
+  "homepage": "https://github.com/casen1955/antigravity-codex-bridge",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查本机 Codex 连接状态并列出最近的本地会话",
+    "你负责制定方案和大纲，然后派本机 Codex 执行并把关验收",
+    "让本机 Codex 以只读模式审查当前项目的改动并汇总意见"
+  ]
+}
