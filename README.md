@@ -103,7 +103,7 @@ It also ships with a `drive-codex` skill (`skills/drive-codex/SKILL.md`) that te
 The test suite uses Node's built-in `node:test` runner and runs on Windows, macOS, and Linux:
 
 ```bash
-node --test server/test/*.test.mjs
+node --test
 ```
 
 ## Caveats

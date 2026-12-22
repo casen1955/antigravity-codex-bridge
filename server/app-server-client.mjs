@@ -330,7 +330,6 @@ export function createAppServerClient(options) {
         }
         finish();
       }, 1500);
-      if (typeof killTimer.unref === "function") killTimer.unref();
 
       target.once("close", finish);
       try {

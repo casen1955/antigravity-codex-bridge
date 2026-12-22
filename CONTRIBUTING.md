@@ -12,5 +12,5 @@ Contributions are welcome!
 ## Running Tests
 
 ```bash
-node --test server/test/*.test.mjs
+node --test
 ```
