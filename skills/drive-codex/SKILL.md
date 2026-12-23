@@ -9,7 +9,7 @@ You are the **Architect / Orchestrator**. Local **Codex** (via `codex-bridge` MC
 
 ## Tools (10)
 
-- `codex_send`: Start a new thread (requires absolute `cwd`) or continue `thread_id`. Defaults to `detail: "compact"`, `concise_mode: true`, `reasoning_summary: "none"`.
+- `codex_send`: Start a new thread (requires absolute `cwd`) or continue `thread_id`. Defaults to `detail: "compact"`, `concise_mode: true`, `reasoning_summary: "none"`, `role: "executor"`. Pass `role: "reviewer"` (without `thread_id`) for an isolated, read-only, ephemeral blind review.
 - `codex_wait`: Poll or wait up to 45s (`wait_seconds: 0` = instant peek). Defaults to `detail: "compact"` + `incremental: true` (returns only `reply_delta` & `new_activity` while running).
 - `codex_steer`: Redirect a **running** turn mid-flight without restarting.
 - `codex_interrupt`: Gracefully stop a running turn.
@@ -41,13 +41,20 @@ New and resumed external threads default to `approval_policy: "on-request"` and 
 - **Ask the human user first** before approving destructive commands (`rm`, `git push`, `git reset --hard`), out-of-workspace writes, global installs, or unexpected network access.
 - For `waiting_input`, answer directly if settled by user intent; otherwise ask the user and relay via `codex_respond_request`.
 
-### 4. Verify Independently Before Reporting Done
-- When `status === "completed"`, inspect changed files (`stats.files`) and run/verify build or test checks yourself before claiming completion.
-- If fixes are needed, send concise review feedback to the same `thread_id` via `codex_send`.
+### 4. Prevent Drift & Echo Chambers (Long Tasks & Reviews)
+- **Never let an implementing thread review itself.** Before approving a milestone, locking a phase, or delivering non-trivial work, run a fresh blind review with `codex_send(role="reviewer", cwd=..., prompt=...)` (the bridge rejects `thread_id` and writable sandboxes on `role: "reviewer"`).
+- **Keep blind-review prompts clean.** Pass **only** the acceptance criteria, target file paths/diff scope, and read-only verification commands — never paste prior chat history, sunk-cost framing ("we already iterated 3 rounds"), or praise ("looks solid").
+- **Reset threads across phases.** On multi-phase tasks, start a new `codex_send` thread per phase with a terse state handoff (goal + changed files + acceptance criteria) instead of dragging one thread across unrelated phases.
+- **Act on `stats.drift_hint`.** When a terminal response includes `stats.drift_hint` (`turns >= 6` or `ctx_pct >= 55`), pause before continuing: call `codex_compact`, start a fresh thread for the next phase, or run a fresh `role: "reviewer"` check.
+- **Respect `REJECT` / `FIX`.** Skip mutual praise; if a blind reviewer returns `REJECT` or `FIX`, fix the cited `file:line` defects and re-verify instead of arguing or softening into a pass.
 
-### 5. Parallel Delegation
+### 5. Verify Independently Before Reporting Done
+- When `status === "completed"`, inspect changed files (`stats.files`) and run/verify build or test checks yourself before claiming completion.
+- If fixes are needed, send concise defect-only feedback (with `file:line` and failing output) to the implementing `thread_id`, then re-check cleanly.
+
+### 6. Parallel Delegation
 - For independent tasks in disjoint directories: launch each with `codex_send(..., wait_seconds: 0)` and coordinate via `codex_wait`. Never run two `workspace-write` threads on overlapping files.
 
-### 6. Troubleshooting
+### 7. Troubleshooting
 - On connection or binary errors, call `codex_health` first.
 - On unsupported-model errors (e.g., `~/.codex/config.toml` pins a model unavailable on the current ChatGPT plan), call `codex_health` to pick an available model (prefer `is_default: true`) and pass it explicitly via `model`.

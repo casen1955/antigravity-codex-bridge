@@ -25,7 +25,7 @@ export const OPT_OUT_NOTIFICATION_METHODS = [
 const DEFAULT_CLIENT_INFO = {
   name: "antigravity-codex-bridge",
   title: "Antigravity Codex Bridge",
-  version: "0.4.0",
+  version: "0.5.0",
 };
 
 const MAX_STDERR_LINES = 50;

@@ -11,6 +11,7 @@ Running Codex as a subagent from Antigravity is surprisingly useful, especially 
 - **Token burn adds up fast.** Streaming raw app-server events and full command output back into Antigravity's context window gets expensive quickly. By default, responses come back as compact zero-indent JSON with incremental polling (`reply_delta` and `new_activity`), omit noisy stdout on successful commands, disable reasoning summaries, and let Antigravity trigger native `thread/compact/start` when a Codex thread gets heavy (`ctx_pct`).
 - **Windows Store Codex updates move the binary path.** Instead of hardcoding a versioned MSIX path, the locator reads `~/.codex/config.toml` first (sub-millisecond), then falls back to querying `OpenAI.Codex` MSIX packages on Windows or scanning `PATH`.
 - **Long turns shouldn't hit MCP timeouts.** Waits are capped at 45 seconds with MCP progress heartbeats, so Antigravity can check in, steer a turn mid-flight (`codex_steer`), or interrupt it cleanly (`codex_interrupt`).
+- **Long threads drift and turn into mutual-praise echo chambers.** When two agents share context across too many turns, they stop challenging each other. `codex_send` supports `role: "reviewer"` which mechanically refuses `thread_id` and writable sandboxes, forces a clean `read-only` + `ephemeral` thread, and injects an adversarial blind-review prompt (`Defects` -> `Checks` -> `Verdict: REJECT | FIX | PASS`). On normal threads, once `turns >= 6` or `ctx_pct >= 55`, terminal `stats` include a one-line `drift_hint` (zero extra bytes on short turns).
 - **No `npm install`.** Everything is plain Node.js ESM (`>= 20`) with zero external dependencies.
 
 ## How it fits together
@@ -79,7 +80,7 @@ If auto-detection doesn't find your binary, point `CODEX_BRIDGE_BIN` to it in `m
 
 | Tool | What it does |
 | :--- | :--- |
-| `codex_send` | Start a new thread (requires an absolute `cwd`) or continue an existing one. Defaults to `detail: "compact"`, `concise_mode: true`, and `reasoning_summary: "none"`. |
+| `codex_send` | Start a new thread (requires an absolute `cwd`) or continue an existing one. Defaults to `detail: "compact"`, `concise_mode: true`, `reasoning_summary: "none"`, and `role: "executor"`. Use `role: "reviewer"` (no `thread_id`) for a fresh read-only ephemeral blind review. |
 | `codex_wait` | Peek (`wait_seconds: 0`) or wait up to 45s for progress/completion. Uses an incremental cursor by default so running turns only return new output. |
 | `codex_steer` | Send a mid-turn correction while Codex is still working. |
 | `codex_interrupt` | Stop an active turn cleanly. |
@@ -90,7 +91,7 @@ If auto-detection doesn't find your binary, point `CODEX_BRIDGE_BIN` to it in `m
 | `codex_fork_thread` | Fork an existing thread into a separate branch. |
 | `codex_health` | Check the resolved `codex` binary, login state, available models, and active bridge threads. |
 
-It also ships with a `drive-codex` skill (`skills/drive-codex/SKILL.md`) that tells Antigravity how to write short, file-path-based briefs, pick reasonable `reasoning_effort` levels, review escalations before approving them, and compact long threads.
+It also ships with a `drive-codex` skill (`skills/drive-codex/SKILL.md`) that tells Antigravity how to write short, file-path-based briefs, pick reasonable `reasoning_effort` levels, reset threads across phases, run fresh `role: "reviewer"` blind checks, review escalations before approving them, and compact long threads.
 
 ## Safety defaults
 

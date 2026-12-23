@@ -701,3 +701,91 @@ test("compact new_activity omits stdout of successful commands to save tokens wh
   assert.match(badCmd.output, /python not found/);
   assert.deepEqual(poll.stats.files, ["applied.js"]);
 });
+
+test("omits turns and drift_hint on short turns and emits drift_hint on terminal turn >= 6 without double-counting", () => {
+  const store = createSessionStore();
+  for (let i = 1; i <= 5; i += 1) {
+    const tid = `turn-${i}`;
+    store.registerTurnStart("th-drift", tid);
+    // Fire duplicate turn/started for turn-1 to prove deduplication
+    if (i === 1) {
+      store.handleNotification("turn/started", { threadId: "th-drift", turn: { id: tid } });
+    }
+    store.handleNotification("turn/completed", {
+      threadId: "th-drift",
+      turn: { id: tid, status: "completed", items: [{ type: "agentMessage", id: `m-${i}`, text: `ok ${i}` }] },
+    });
+    const snap = store.getTurnSnapshot("th-drift", { detail: "compact" });
+    assert.equal(snap.stats?.turns, undefined);
+    assert.equal(snap.stats?.drift_hint, undefined);
+  }
+
+  // Turn 6: while running, incremental poll must NOT emit drift_hint or turns
+  store.registerTurnStart("th-drift", "turn-6");
+  store.handleNotification("turn/started", { threadId: "th-drift", turn: { id: "turn-6" } });
+  const runningSnap = store.getTurnSnapshot("th-drift", { detail: "compact", incremental: true });
+  assert.equal(runningSnap.stats?.turns, undefined);
+  assert.equal(runningSnap.stats?.drift_hint, undefined);
+
+  // Once terminal, turn 6 emits turns=6 and drift_hint
+  store.handleNotification("turn/completed", {
+    threadId: "th-drift",
+    turn: { id: "turn-6", status: "completed", items: [{ type: "agentMessage", id: "m-6", text: "ok 6" }] },
+  });
+  const doneSnap = store.getTurnSnapshot("th-drift", { detail: "compact" });
+  assert.equal(doneSnap.stats?.turns, 6);
+  assert.match(doneSnap.stats?.drift_hint || "", /compact/i);
+  assert.match(doneSnap.stats?.drift_hint || "", /reviewer/i);
+});
+
+test("emits drift_hint when terminal ctx_pct >= 55 and resets turn counter after compaction", () => {
+  const store = createSessionStore();
+  store.registerTurnStart("th-ctx", "t-1");
+  store.handleNotification("thread/tokenUsage/updated", {
+    threadId: "th-ctx",
+    turnId: "t-1",
+    tokenUsage: {
+      total: { totalTokens: 60000 },
+      last: { totalTokens: 60000 },
+      modelContextWindow: 100000,
+    },
+  });
+  // Running snapshot does not emit drift_hint
+  assert.equal(store.getTurnSnapshot("th-ctx", { detail: "compact", incremental: true }).stats?.drift_hint, undefined);
+  store.handleNotification("turn/completed", {
+    threadId: "th-ctx",
+    turn: { id: "t-1", status: "completed", items: [] },
+  });
+  const ctxSnap = store.getTurnSnapshot("th-ctx", { detail: "compact" });
+  assert.equal(ctxSnap.stats?.ctx_pct, 60);
+  assert.equal(ctxSnap.stats?.turns, undefined);
+  assert.match(ctxSnap.stats?.drift_hint || "", /60% ctx/i);
+
+  // Compaction resets turn counter and compaction turn itself is not counted
+  for (let i = 1; i <= 6; i += 1) {
+    store.registerTurnStart("th-cmp-reset", `t-${i}`);
+    store.handleNotification("turn/completed", {
+      threadId: "th-cmp-reset",
+      turn: { id: `t-${i}`, status: "completed", items: [] },
+    });
+  }
+  assert.equal(store.getTurnSnapshot("th-cmp-reset").stats?.turns, 6);
+
+  store.registerCompactionStart("th-cmp-reset");
+  store.handleNotification("turn/started", { threadId: "th-cmp-reset", turn: { id: "cmp-turn" } });
+  store.handleNotification("thread/compacted", { threadId: "th-cmp-reset" });
+  store.handleNotification("turn/completed", {
+    threadId: "th-cmp-reset",
+    turn: { id: "cmp-turn", status: "completed", items: [] },
+  });
+  assert.equal(store.getCompactionSnapshot("th-cmp-reset").status, "compacted");
+
+  store.registerTurnStart("th-cmp-reset", "t-after-1");
+  store.handleNotification("turn/completed", {
+    threadId: "th-cmp-reset",
+    turn: { id: "t-after-1", status: "completed", items: [] },
+  });
+  const postSnap = store.getTurnSnapshot("th-cmp-reset");
+  assert.equal(postSnap.stats?.turns, undefined);
+  assert.equal(postSnap.stats?.drift_hint, undefined);
+});

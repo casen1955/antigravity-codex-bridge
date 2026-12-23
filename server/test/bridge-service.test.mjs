@@ -9,7 +9,7 @@ const MISSING_DIR = path.resolve(os.tmpdir(), "codex-bridge-missing");
 const SHOT_FILE = path.join(WORK_DIR, "shot.png");
 const MOCK_HOME = path.resolve(os.tmpdir(), "mock-codex-home");
 import { createSessionStore } from "../session-store.mjs";
-import { createBridgeService, CONCISE_SUBAGENT_INSTRUCTIONS, TOOLS } from "../bridge-service.mjs";
+import { createBridgeService, CONCISE_SUBAGENT_INSTRUCTIONS, BLIND_REVIEWER_INSTRUCTIONS, TOOLS } from "../bridge-service.mjs";
 
 function makeFakeEnv(handlers = {}) {
   const store = createSessionStore();
@@ -752,4 +752,90 @@ test("paginates model/list across cursors so models on page 2 are recognized as 
   await env.bridge.callTool("codex_send", { prompt: "hi", cwd: WORK_DIR, wait_seconds: 5 }, makeCtx());
   const turnCall = env.calls.find((c) => c.method === "turn/start");
   assert.equal("model" in turnCall.params, false, "page-2 model is supported and must not trigger fallback");
+});
+
+test("codex_send role='reviewer' enforces fresh read-only ephemeral thread with blind-reviewer instructions", async () => {
+  let startCount = 0;
+  const env = makeFakeEnv({
+    "model/list": () => ({ data: [{ id: "gpt-default", isDefault: true }], nextCursor: null }),
+    "thread/start": (params) => {
+      startCount += 1;
+      return {
+        thread: { id: `th-rev-${startCount}` },
+        cwd: params.cwd,
+        model: "gpt-default",
+        sandbox: params.sandbox,
+        approvalPolicy: params.approvalPolicy,
+        approvalsReviewer: params.approvalsReviewer,
+      };
+    },
+    "turn/start": (params, { store }) => {
+      store.handleNotification("turn/completed", {
+        threadId: params.threadId,
+        turn: { id: `t-rev-${startCount}`, status: "completed", items: [{ type: "agentMessage", id: "m1", text: "Verdict: PASS" }] },
+      });
+      return { turn: { id: `t-rev-${startCount}`, status: "inProgress" } };
+    },
+  });
+
+  // Default reviewer settings: read-only + ephemeral=true + BLIND_REVIEWER_INSTRUCTIONS
+  await env.bridge.callTool("codex_send", { prompt: "Review auth.mjs", cwd: WORK_DIR, role: "reviewer", wait_seconds: 5 }, makeCtx());
+  const firstStart = env.calls.filter((c) => c.method === "thread/start")[0];
+  assert.equal(firstStart.params.sandbox, "read-only");
+  assert.equal(firstStart.params.ephemeral, true);
+  assert.equal(firstStart.params.developerInstructions, BLIND_REVIEWER_INSTRUCTIONS);
+  assert.match(BLIND_REVIEWER_INSTRUCTIONS, /Defects/i);
+  assert.match(BLIND_REVIEWER_INSTRUCTIONS, /Verdict/i);
+  assert.match(BLIND_REVIEWER_INSTRUCTIONS, /REJECT.*FIX.*PASS/);
+  assert.match(BLIND_REVIEWER_INSTRUCTIONS, /praise/i);
+
+  // Explicit ephemeral: false and custom developer_instructions merge cleanly
+  await env.bridge.callTool(
+    "codex_send",
+    {
+      prompt: "Review sql.mjs",
+      cwd: WORK_DIR,
+      role: "reviewer",
+      ephemeral: false,
+      developer_instructions: "Focus on injection paths.",
+      wait_seconds: 5,
+    },
+    makeCtx()
+  );
+  const secondStart = env.calls.filter((c) => c.method === "thread/start")[1];
+  assert.equal(secondStart.params.sandbox, "read-only");
+  assert.equal(secondStart.params.ephemeral, false);
+  assert.equal(secondStart.params.developerInstructions, `${BLIND_REVIEWER_INSTRUCTIONS}\n\nFocus on injection paths.`);
+});
+
+test("codex_send rejects role with existing thread_id, writable sandbox on reviewer, and invalid role", async () => {
+  const env = makeFakeEnv({});
+  env.store.markThreadLoaded("th-existing", { cwd: WORK_DIR, sandbox: "workspace-write" });
+
+  await assert.rejects(
+    () => env.bridge.callTool("codex_send", { thread_id: "th-existing", prompt: "review yourself", role: "reviewer" }, makeCtx()),
+    /fresh isolated thread/i
+  );
+  await assert.rejects(
+    () => env.bridge.callTool("codex_send", { thread_id: "th-existing", prompt: "continue", role: "executor" }, makeCtx()),
+    /cannot be set when continuing/i
+  );
+  await assert.rejects(
+    () => env.bridge.callTool("codex_send", { cwd: WORK_DIR, prompt: "review", role: "reviewer", sandbox: "workspace-write" }, makeCtx()),
+    /read-only/i
+  );
+  await assert.rejects(
+    () => env.bridge.callTool("codex_send", { cwd: WORK_DIR, prompt: "review", role: "reviewer", sandbox: "danger-full-access" }, makeCtx()),
+    /read-only/i
+  );
+  await assert.rejects(
+    () => env.bridge.callTool("codex_send", { cwd: WORK_DIR, prompt: "hi", role: "boss" }, makeCtx()),
+    /Invalid role/i
+  );
+});
+
+test("CONCISE_SUBAGENT_INSTRUCTIONS forbids praise filler and requires challenging flawed premises", () => {
+  assert.match(CONCISE_SUBAGENT_INSTRUCTIONS, /praise/i);
+  assert.match(CONCISE_SUBAGENT_INSTRUCTIONS, /flawed/i);
+  assert.match(CONCISE_SUBAGENT_INSTRUCTIONS, /file:line/i);
 });

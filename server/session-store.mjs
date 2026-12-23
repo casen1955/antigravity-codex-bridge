@@ -12,6 +12,8 @@ export const LIMITS = {
   FAILED_CMD_OUTPUT: 400,
   MAX_STATS_FILES: 30,
   MAX_STORED_TURNS: 200,
+  DRIFT_TURNS: 6,
+  DRIFT_CTX_PCT: 55,
 };
 
 const TERMINAL_STATUSES = new Set(["completed", "interrupted", "failed"]);
@@ -163,10 +165,16 @@ export function createSessionStore() {
   function ensureThreadMeta(threadId) {
     let meta = threadMeta.get(threadId);
     if (!meta) {
-      meta = { cwd: null, model: null, latestTurnId: null };
+      meta = { cwd: null, model: null, latestTurnId: null, countedTurnIds: new Set() };
       threadMeta.set(threadId, meta);
     }
     return meta;
+  }
+
+  function recordThreadTurn(threadId, turnId) {
+    if (!threadId || !turnId) return;
+    if (isCompactionRunning(threadId)) return;
+    ensureThreadMeta(threadId).countedTurnIds.add(turnId);
   }
 
   function evictOldCompletedTurns() {
@@ -290,6 +298,9 @@ export function createSessionStore() {
       completedAtMs: Date.now(),
       error,
     });
+    if (status === "compacted") {
+      threadMeta.get(threadId)?.countedTurnIds?.clear();
+    }
     notifyCompactionWaiters(threadId);
   }
 
@@ -433,6 +444,7 @@ export function createSessionStore() {
   }
 
   function registerTurnStart(threadId, turnId) {
+    recordThreadTurn(threadId, turnId);
     const turn = ensureTurn(threadId, turnId, { makeLatest: true });
     if (!TERMINAL_STATUSES.has(turn.status)) {
       turn.status = "running";
@@ -606,12 +618,19 @@ export function createSessionStore() {
     }
 
     if (method === "turn/started" && params.turn?.id) {
+      const activeCompaction = compactions.get(threadId);
+      const isCompactionTurn =
+        activeCompaction &&
+        activeCompaction.status === "running" &&
+        params.turn.id !== activeCompaction.ignoredTurnId;
+      if (!isCompactionTurn) {
+        recordThreadTurn(threadId, params.turn.id);
+      }
       const turn = ensureTurn(threadId, params.turn.id, { makeLatest: true });
       if (!TERMINAL_STATUSES.has(turn.status)) {
         turn.status = "running";
       }
-      const activeCompaction = compactions.get(threadId);
-      if (activeCompaction && activeCompaction.status === "running" && !activeCompaction.turnId && params.turn.id !== activeCompaction.ignoredTurnId) {
+      if (isCompactionTurn && !activeCompaction.turnId) {
         activeCompaction.turnId = params.turn.id;
       }
       return;
@@ -790,7 +809,7 @@ export function createSessionStore() {
     notifyWaiters();
   }
 
-  function buildStats(turn, now) {
+  function buildStats(turn, now, { isTerminal = false } = {}) {
     const stats = {};
     if (turn.seenCmdIds.size > 0) stats.cmds = turn.seenCmdIds.size;
     if (turn.failedCmdIds.size > 0) stats.failed_cmds = turn.failedCmdIds.size;
@@ -825,6 +844,19 @@ export function createSessionStore() {
     const ms = turn.durationMs ?? Math.max(0, now - turn.startedAtMs);
     if (ms > 0) {
       stats.duration_s = Math.round((ms / 1000) * 10) / 10;
+    }
+    if (isTerminal) {
+      const turnCount = threadMeta.get(turn.threadId)?.countedTurnIds?.size || 0;
+      const ctxPct = typeof stats.ctx_pct === "number" ? stats.ctx_pct : 0;
+      const highTurns = turnCount >= LIMITS.DRIFT_TURNS;
+      const highCtx = ctxPct >= LIMITS.DRIFT_CTX_PCT;
+      if (highTurns || highCtx) {
+        if (highTurns) stats.turns = turnCount;
+        const reasons = [];
+        if (highTurns) reasons.push(`${turnCount} turns`);
+        if (highCtx) reasons.push(`${ctxPct}% ctx`);
+        stats.drift_hint = `Long thread (${reasons.join(", ")}): compact, start a fresh thread for the next phase, or run role='reviewer' for blind review.`;
+      }
     }
     return Object.keys(stats).length > 0 ? stats : null;
   }
@@ -1012,7 +1044,7 @@ export function createSessionStore() {
       }
     }
 
-    const stats = buildStats(turn, now);
+    const stats = buildStats(turn, now, { isTerminal });
     if (stats) {
       snap.stats = stats;
     }

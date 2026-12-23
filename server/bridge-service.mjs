@@ -13,14 +13,25 @@ const VALID_DECISIONS = new Set(["accept", "acceptForSession", "decline", "cance
 const VALID_DETAILS = new Set(["compact", "normal", "full"]);
 const VALID_READ_DETAILS = new Set(["compact", "full"]);
 const VALID_REASONING_SUMMARIES = new Set(["none", "auto", "concise", "detailed"]);
+const VALID_ROLES = new Set(["executor", "reviewer"]);
 
 const MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
 
 export const CONCISE_SUBAGENT_INSTRUCTIONS =
   "You are an executor subagent invoked programmatically by an orchestrator agent, not a human chat UI. " +
-  "Be maximally concise: skip greetings, preambles, and restating the prompt; minimize exploratory shell calls; " +
+  "Be maximally concise: skip greetings, praise, agreement filler, and restating the prompt; minimize exploratory shell calls; " +
+  "if a premise or instruction looks flawed, say so plainly; cite file:line or command output for claims and list gaps/unverified assumptions under Blockers instead of smoothing them over; " +
   "if a tool or runtime (e.g. python) is missing/unavailable in the sandbox, stop after 1 check and report it under Blockers instead of retrying paths; " +
   "reply in compact bullets covering Status, Files Changed (paths only), Verification (command + pass/fail + key output), and Blockers (if any).";
+
+export const BLIND_REVIEWER_INSTRUCTIONS =
+  "You are an independent, fresh-context blind code/task reviewer invoked by an orchestrator agent. " +
+  "Be adversarial, factual, and concise: zero greetings, praise, optimism, or agreement filler; " +
+  "assume bugs, regressions, or missing edge cases exist until verified directly from files or read-only commands; " +
+  "reply strictly in compact bullets in this order: " +
+  "1) Defects (severity-ordered with file:line and concrete failure scenario; list remaining risks/weakest spots before approving, or 'None verified' only after inspecting all targets), " +
+  "2) Checks (what you directly inspected/verified vs could not verify), " +
+  "3) Verdict (single line: REJECT | FIX | PASS).";
 
 export const TOOLS = [
   {
@@ -35,6 +46,11 @@ export const TOOLS = [
         cwd: { type: "string", description: "Absolute working directory (required for new thread)." },
         images: { type: "array", items: { type: "string" }, description: "Absolute local image file paths." },
         sandbox: { type: "string", enum: ["workspace-write", "read-only", "danger-full-access"] },
+        role: {
+          type: "string",
+          enum: ["executor", "reviewer"],
+          description: "New thread preset: 'executor' (default) or 'reviewer' (fresh read-only ephemeral blind review).",
+        },
         approval_policy: { type: "string", enum: ["on-request", "never", "untrusted"] },
         approvals_reviewer: { type: "string", enum: ["user", "auto_review"] },
         model: { type: "string", description: "Optional model override." },
@@ -182,6 +198,11 @@ export const TOOLS = [
         cwd: { type: "string" },
         model: { type: "string" },
         sandbox: { type: "string", enum: ["workspace-write", "read-only", "danger-full-access"] },
+        role: {
+          type: "string",
+          enum: ["executor", "reviewer"],
+          description: "New thread preset: 'executor' (default) or 'reviewer' (fresh read-only ephemeral blind review).",
+        },
         approval_policy: { type: "string", enum: ["on-request", "never", "untrusted"] },
         approvals_reviewer: { type: "string", enum: ["user", "auto_review"] },
         concise_mode: { type: "boolean" },
@@ -248,12 +269,13 @@ function truncateReadText(text, maxChars = MAX_READ_TURN_COMPACT) {
   return `${text.slice(0, maxChars)}... [truncated ${omitted} chars]`;
 }
 
-function composeDeveloperInstructions(customInstructions, conciseMode) {
+function composeDeveloperInstructions(customInstructions, conciseMode, role = "executor") {
   const custom = typeof customInstructions === "string" && customInstructions.trim() ? customInstructions.trim() : null;
   if (conciseMode === false) {
     return custom || undefined;
   }
-  return custom ? `${CONCISE_SUBAGENT_INSTRUCTIONS}\n\n${custom}` : CONCISE_SUBAGENT_INSTRUCTIONS;
+  const base = role === "reviewer" ? BLIND_REVIEWER_INSTRUCTIONS : CONCISE_SUBAGENT_INSTRUCTIONS;
+  return custom ? `${base}\n\n${custom}` : base;
 }
 
 function mapV1ReviewDecision(decision) {
@@ -523,6 +545,7 @@ export function createBridgeService(deps) {
 
   async function handleSend(args, ctx) {
     validateEnum("sandbox", args.sandbox, VALID_SANDBOXES);
+    validateEnum("role", args.role, VALID_ROLES);
     validateEnum("approval_policy", args.approval_policy, VALID_APPROVAL_POLICIES);
     validateEnum("approvals_reviewer", args.approvals_reviewer, VALID_REVIEWERS);
     validateEnum("detail", args.detail, VALID_DETAILS);
@@ -540,7 +563,11 @@ export function createBridgeService(deps) {
     let fallbackModel = null;
     if (isNewThread) {
       assertExistingDirectory(args.cwd, "cwd");
-      const sandbox = args.sandbox ?? "workspace-write";
+      const role = args.role || "executor";
+      if (role === "reviewer" && args.sandbox !== undefined && args.sandbox !== "read-only") {
+        throw new Error(`'role: reviewer' only allows sandbox 'read-only' (received '${args.sandbox}').`);
+      }
+      const sandbox = args.sandbox ?? (role === "reviewer" ? "read-only" : "workspace-write");
       const approvalPolicy = args.approval_policy ?? "on-request";
       const approvalsReviewer = args.approvals_reviewer ?? "user";
 
@@ -551,11 +578,12 @@ export function createBridgeService(deps) {
         approvalsReviewer,
       };
       if (args.model) startParams.model = args.model;
-      const devInstructions = composeDeveloperInstructions(args.developer_instructions, args.concise_mode);
+      const devInstructions = composeDeveloperInstructions(args.developer_instructions, args.concise_mode, role);
       if (devInstructions !== undefined) {
         startParams.developerInstructions = devInstructions;
       }
-      if (args.ephemeral !== undefined) startParams.ephemeral = Boolean(args.ephemeral);
+      const effectiveEphemeral = args.ephemeral !== undefined ? Boolean(args.ephemeral) : role === "reviewer" ? true : undefined;
+      if (effectiveEphemeral !== undefined) startParams.ephemeral = effectiveEphemeral;
 
       const started = await client.request("thread/start", startParams);
       threadId = started?.thread?.id;
@@ -591,6 +619,16 @@ export function createBridgeService(deps) {
         approvalsReviewer: started.approvalsReviewer || approvalsReviewer,
       });
     } else {
+      if (args.role !== undefined) {
+        if (args.role === "reviewer") {
+          throw new Error(
+            "'role: reviewer' requires a fresh isolated thread (omit 'thread_id') to prevent shared-context bias."
+          );
+        }
+        throw new Error(
+          "'role' cannot be set when continuing an existing thread_id. Start a new thread or use codex_fork_thread."
+        );
+      }
       if (args.developer_instructions !== undefined) {
         throw new Error(
           "'developer_instructions' cannot be set when continuing an existing thread_id. Start a new thread or use codex_fork_thread."
@@ -892,6 +930,7 @@ export function createBridgeService(deps) {
     const threadId = args.thread_id?.trim();
     if (!threadId) throw new Error("'thread_id' is required.");
     validateEnum("sandbox", args.sandbox, VALID_SANDBOXES);
+    validateEnum("role", args.role, VALID_ROLES);
     validateEnum("approval_policy", args.approval_policy, VALID_APPROVAL_POLICIES);
     validateEnum("approvals_reviewer", args.approvals_reviewer, VALID_REVIEWERS);
     assertNotAborted(ctx);
